@@ -56,6 +56,8 @@ header{display:flex;align-items:center;justify-content:space-between;gap:16px;fl
 .tool{background:transparent;border:1px solid var(--line);border-radius:8px;padding:.45em .8em;color:var(--muted);font-size:.9em}
 .tool:hover{color:var(--text);border-color:var(--muted)}
 .tool.girando{opacity:.5}
+.aviso{flex:1 0 100%;background:var(--amarelo-soft,rgba(245,181,68,.14));border:1px solid var(--amarelo);color:var(--text);border-radius:8px;padding:.5em .9em;font-size:.9em;line-height:1.35}
+.aviso strong{color:var(--amarelo)}
 body.tv .tools,body.tv .navbtn{opacity:0;transition:opacity .3s}
 body.tv header:hover .tools,body.tv header:hover .navbtn{opacity:1}
 
@@ -169,6 +171,7 @@ footer .err{color:var(--muted)}
       </div>
       <time id="clock">--:--</time>
     </div>
+    <div class="aviso" id="aviso" role="status" hidden></div>
   </header>
 
   <main>
@@ -727,8 +730,13 @@ footer .err{color:var(--muted)}
   const dados = { kpis: null, funil: null, proc: null, exec: null, dil: null, exito: null, mc: null };
   const erros = { kpis: null, funil: null, proc: null, exec: null, dil: null, exito: null, mc: null };
   let ultimaCarga = null;
+  /* Virada do mês: enquanto a equipe não cria as abas do mês novo nas planilhas
+     de Metas e Resultados, os quadros de metas mostram o fechamento do mês
+     anterior (em vez de "sem dado") e o aviso no topo diz isso. `anterior` guarda
+     o mês usado no lugar ({mes, ano}) ou null quando tudo veio do mês da tela. */
+  let anterior = null;
 
-  const nf = new Intl.NumberFormat('pt-BR');
+  const nf =new Intl.NumberFormat('pt-BR');
   const nf1 = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
   const cf = new Intl.NumberFormat('pt-BR', { notation: 'compact', maximumFractionDigits: 1 });
   const fmt = (v, t) => v == null ? '—' : t === 'r' ? (Math.abs(v) >= 10000 ? cf.format(v) : nf.format(Math.round(v))) : t === '%' ? nf1.format(v) + '%' : nf.format(Math.round(v));
@@ -806,10 +814,15 @@ footer .err{color:var(--muted)}
     // o Processual usa "dias contabilizados". A meta proporcional de cada lado segue a sua conta.
     const dc = dados.mc && dados.mc.dias, dp = dados.proc && dados.proc.dias;
     const ok = d => d && d.cont != null && d.total != null;
-    $('dias').textContent = [
+    // Com o mês anterior no lugar, os "dias" são os dele: melhor não mostrar do que mostrar errado
+    $('dias').textContent = anterior ? '' : [
       ok(dc) ? `Comercial: ${dc.corridos ? 'dia' : 'dia útil'} ${nf.format(dc.cont)} de ${nf.format(dc.total)}` : '',
       ok(dp) ? `Processual: dia útil ${nf.format(dp.cont)} de ${nf.format(dp.total)}` : '',
     ].filter(Boolean).join(' · ');
+    const av = $('aviso');
+    av.hidden = !anterior;
+    if (anterior) av.innerHTML = `<strong>${MESES[sel.mes]} ainda não tem aba nas planilhas de Metas e Resultados.</strong> ` +
+      `Os números de metas abaixo são do fechamento de ${MESES[anterior.mes]}; Alvarás a receber e Diligências seguem a posição de hoje.`;
 
     // ----- Comercial -----
     const K = dados.kpis ? dados.kpis.linhas : {}, F = dados.funil;
@@ -893,17 +906,43 @@ footer .err{color:var(--muted)}
     $('updated').textContent = ultimaCarga ? 'Atualizado às ' + ultimaCarga.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) + ' · atualiza sozinho a cada ' + AUTO_REFRESH_MIN + ' min' : '';
   }
 
+  /* Mês já encerrado: a "meta proporcional" que a aba traz foi recalculada pela data
+     de hoje (ex.: "dia 2 de 31") e não vale mais. Vale a meta cheia do mês, e o % passa
+     a ser resultado ÷ meta (pctDe recalcula quando pct é nulo). */
+  function fecharMes(o) {
+    if (o && typeof o === 'object') {
+      if ('meta' in o && 'metaProp' in o) { o.metaProp = o.meta; o.pct = null; }
+      Object.values(o).forEach(fecharMes);
+    }
+    return o;
+  }
+
   let carregando = false;
   async function carregar() {
     if (carregando) return; carregando = true;
     $('refresh').classList.add('girando');
     const m = { ...sel };
-    const [a, b, c, x, y, z, w] = await Promise.allSettled([lerKpisComercial(m), lerFunil(m), lerProcessual(m),
+    const res = await Promise.allSettled([lerKpisComercial(m), lerFunil(m), lerProcessual(m),
       EXEC.semAcesso ? Promise.reject(new Error('visível só para Administração e Lideranças')) : lerAlvarasReceber(),
       DIL.semAcesso ? Promise.reject(new Error('visível só para Administração e Lideranças')) : lerDiligencias(),
       lerExito(m), lerMetasComercial(m)]);
+    /* Mês corrente sem aba criada ainda: refaz só as leituras mensais (kpis 0, funil 1,
+       processual 2, êxito 5, metas do comercial 6) com o mês anterior. */
+    let usouAnterior = null;
+    const agora = mesAtual();
+    if (m.mes === agora.mes && m.ano === agora.ano) {
+      const t = m.ano * 12 + m.mes - 1, ant = { ano: Math.floor(t / 12), mes: t % 12 };
+      const semAba = r => r.status === 'rejected' && /aba do mês (não encontrada|ainda vazia)/.test((r.reason && r.reason.message) || '');
+      const leitores = { 0: lerKpisComercial, 1: lerFunil, 2: lerProcessual, 5: lerExito, 6: lerMetasComercial };
+      const faltam = Object.keys(leitores).map(Number).filter(i => semAba(res[i]));
+      if (faltam.length && t >= PRIMEIRO_MES.ano * 12 + PRIMEIRO_MES.mes) {
+        const novos = await Promise.allSettled(faltam.map(i => leitores[i](ant)));
+        faltam.forEach((i, j) => { if (novos[j].status === 'fulfilled') { res[i] = { status: 'fulfilled', value: fecharMes(novos[j].value) }; usouAnterior = ant; } });
+      }
+    }
     if (m.mes === sel.mes && m.ano === sel.ano) {
-      [['kpis', a], ['funil', b], ['proc', c], ['exec', x], ['dil', y], ['exito', z], ['mc', w]].forEach(([k, r]) => {
+      anterior = usouAnterior;
+      [['kpis', res[0]], ['funil', res[1]], ['proc', res[2]], ['exec', res[3]], ['dil', res[4]], ['exito', res[5]], ['mc', res[6]]].forEach(([k, r]) => {
         dados[k] = r.status === 'fulfilled' ? r.value : null;
         erros[k] = r.status === 'rejected' ? r.reason : null;
       });
@@ -916,6 +955,7 @@ footer .err{color:var(--muted)}
   function trocarMes(delta) {
     const t = sel.ano * 12 + sel.mes + delta;
     sel = { ano: Math.floor(t / 12), mes: t % 12 };
+    anterior = null;
     dados.kpis = dados.funil = dados.proc = dados.exito = dados.mc = null; erros.kpis = erros.funil = erros.proc = erros.exito = erros.mc = null;
     render(); carregar();
   }
